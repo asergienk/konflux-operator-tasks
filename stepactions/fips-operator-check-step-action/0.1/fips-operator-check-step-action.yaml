@@ -246,6 +246,15 @@ spec:
       fi
 
       mapfile -d ' ' -t related_images < <(cat /tekton/home/unique_related_images.txt)
+
+      # Debug: pad to 10 images to test report with larger image sets
+      _orig=("${related_images[@]}")
+      while [ "${#related_images[@]}" -lt 10 ]; do
+        related_images+=("${_orig[@]}")
+      done
+      related_images=("${related_images[@]:0:10}")
+      unset _orig
+
       echo "Related images are :"
       printf "%s\n" "${related_images[@]}"
 
@@ -311,6 +320,7 @@ spec:
           "${warnings_counter}" \
           "${error_counter}"; then
         echo "FIPS report written to /tekton/home/fips-report.json"
+        cat /tekton/home/fips-report.json
       else
         echo "WARNING: Failed to write FIPS report to /tekton/home/fips-report.json" >&2
       fi
