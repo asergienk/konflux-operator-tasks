@@ -342,7 +342,7 @@ spec:
           - name: url
             value: https://github.com/asergienk/konflux-operator-tasks
           - name: revision
-            value: 6d20128b487c9c6c8beb7e0a74d79c70ad2dc66f
+            value: 6d20128fdb50562aa0c9cafe49fc09744efdfe2a
           - name: pathInRepo
             value: stepactions/fips-operator-check-step-action/0.1/fips-operator-check-step-action.yaml
         resolver: git
