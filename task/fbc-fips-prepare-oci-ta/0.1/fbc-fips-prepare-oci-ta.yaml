@@ -12,7 +12,9 @@ metadata:
 spec:
   description: |-
     Prepare images for parallel FIPS checking by extracting, deduplicating, and distributing across buckets.
-    This task is designed to work with fbc-fips-check-matrix-based-oci-ta using matrix expansion.
+    Supports both base-image FBC (OCP version from base image tag) and binaryless FBC (OCP versions from
+    the dev.konflux-ci.fbc.openshift.versions label). This task is designed to work with
+    fbc-fips-check-matrix-based-oci-ta using matrix expansion.
   params:
     - name: SOURCE_ARTIFACT
       description: The Trusted Artifact URI pointing to the artifact with the application source code
@@ -87,9 +89,20 @@ spec:
         # shellcheck source=/dev/null
         . /utils.sh
 
-        unique_related_images=()
-        digests_processed=()
         images_processed_template='{"image": {"pullspec": "'"$IMAGE_URL"'", "digests": [%s]}}'
+
+        fail() {
+          local result_type="$1" note="$2"
+          local test_output
+          if [ "$result_type" == "ERROR" ]; then
+            test_output=$(make_result_json -r ERROR -t "${note}")
+          else
+            test_output=$(make_result_json -r FAILURE -f 1 -t "${note}")
+          fi
+          echo "${note}"
+          echo "${test_output}" > /tekton/home/test_output.txt
+          exit 0
+        }
 
         image_mirror_map=""
         mirror_set="${SOURCE_CODE_DIR}/source/${IMAGE_MIRROR_SET_PATH}"
@@ -112,169 +125,230 @@ spec:
         image_manifests=$(get_image_manifests -i "${image_and_digest}")
         echo "Image manifests are $image_manifests"
 
-        echo "Getting Target ocp version for the FBC fragment"
         image_manifest_sha=$(echo "${image_manifests}" | jq -r 'to_entries[0].value')
-        target_ocp_version=$(get_ocp_version_from_fbc_fragment "$image_without_tag@$image_manifest_sha")
-        echo "${target_ocp_version#v}" >"/tekton/home/target_ocp_version.txt"
-        echo "Target OCP version: ${target_ocp_version}"
 
-        target_index_url=$(get_target_fbc_catalog_image -i "${image_and_digest}")
-        echo "Target index: ${target_index_url}"
+        # --- MODE DETECTION ---
+        # Binaryless FBC: dev.konflux-ci.fbc.openshift.versions label is a JSON array of versions.
+        # Base-image FBC: OCP version derived from the base image tag (plain string).
+        echo "Detecting FBC mode"
+        ocp_version_raw=$(get_ocp_version_from_fbc_fragment "$image_without_tag@$image_manifest_sha")
+        echo "OCP version raw from fragment: ${ocp_version_raw}"
 
-        target_index_repo_reg=$(get_image_registry_and_repository "${target_index_url}")
+        if echo "${ocp_version_raw}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+          echo "Binaryless FBC detected (dev.konflux-ci.fbc.openshift.versions label)."
+          mode="binaryless"
+          OCP_VERSIONS=$(echo "${ocp_version_raw}" | jq -r '.[]' | sed 's/^v//' | sort -V | uniq | xargs)
+          if [[ -z "${OCP_VERSIONS}" ]]; then
+            fail FAILURE "Task $(context.task.name) failed: Could not read any target OCP version from the 'dev.konflux-ci.fbc.openshift.versions' label."
+          fi
+          echo "Target OCP versions: ${OCP_VERSIONS}"
+          base_image_target_index_url=""
+        else
+          echo "Base-image FBC detected (OCP version from base image tag)."
+          mode="base-image"
+          target_ocp_version="${ocp_version_raw}"
+          echo "${target_ocp_version#v}" > "/tekton/home/target_ocp_version.txt"
+          echo "Target OCP version: ${target_ocp_version}"
+          base_image_target_index_url=$(get_target_fbc_catalog_image -i "${image_and_digest}")
+          echo "Target index: ${base_image_target_index_url}"
+          OCP_VERSIONS="${target_ocp_version#v}"
+        fi
 
-        # Get package names from fragment
+        # Collect arch shas upfront; needed by both modes.
+        declare -a arch_shas=()
+        declare -a digests_processed=()
+        while read -r _ arch_sha; do
+          arch_shas+=("${arch_sha}")
+          digests_processed+=("\"${arch_sha}\"")
+        done < <(echo "$image_manifests" | jq -r 'to_entries[] | "\(.key) \(.value)"')
+
+        # Render the FBC fragment once; the package list is version-independent.
         echo "Rendering FBC fragment: ${image_and_digest}"
         rendered_fbc_image_file=$(render_opm -t "${image_and_digest}" --file)
         if [[ ! -f "${rendered_fbc_image_file}" ]]; then
-          note="Task fbc-fips-check-oci-ta failed: Unable to render the FBC fragment image: ${image_and_digest}"
-          echo "${note}"
-          TEST_OUTPUT=$(make_result_json -r ERROR -t "${note}")
-          echo "${TEST_OUTPUT}" > /tekton/home/test_output.txt
-          exit 0
+          fail ERROR "Task $(context.task.name) failed: Unable to render the FBC fragment image: ${image_and_digest}"
         fi
         echo "Getting package names in FBC fragment"
         if ! fragment_pkg_names=$(extract_unique_package_names_from_catalog "${rendered_fbc_image_file}" --file); then
-          note="Task fbc-fips-check-oci-ta failed: Could not get package names from FBC fragment."
-          echo "${note}"
-          TEST_OUTPUT=$(make_result_json -r FAILURE -f 1 -t "$note")
-          echo "${TEST_OUTPUT}" > /tekton/home/test_output.txt
-          exit 0
+          fail FAILURE "Task $(context.task.name) failed: Could not get package names from FBC fragment."
         fi
         echo "Packages in FBC fragment: ${fragment_pkg_names}"
 
-        # Get package names from target index
-        echo "Rendering target index: ${target_index_url}"
-        rendered_target_index_file=$(render_opm -t "${target_index_url}" --file)
-        if [[ ! -f "${rendered_target_index_file}" ]]; then
-          note="Task fbc-fips-check-oci-ta failed: Unable to render the fragment target index image: ${IMAGE_URL}"
-          echo "${note}"
-          TEST_OUTPUT=$(make_result_json -r ERROR -t "${note}")
-          echo "${TEST_OUTPUT}" > /tekton/home/test_output.txt
-          exit 0
-        fi
+        # Bundle evaluation is version-independent: cache the scan decision and related images per
+        # bundle so each bundle is rendered and inspected only once across all OCP versions.
+        declare -A bundle_scan_decision_map
+        declare -A bundle_related_images_map
+        # Per-version related images map (single key for base-image mode).
+        declare -A ocp_version_related_images_map
+        FIPS_CUTOFF_EPOCH=1738281600
 
-        if ! ti_pkg_names=$(extract_unique_package_names_from_catalog "${rendered_target_index_file}" --file); then
-          note="Task fbc-fips-check-oci-ta failed: Could not get package names from the target index."
-          echo "${note}"
-          TEST_OUTPUT=$(make_result_json -r FAILURE -f 1 -t "$note")
-          echo "${TEST_OUTPUT}" > /tekton/home/test_output.txt
-          exit 0
-        fi
+        # --- CORE LOOP (runs once for base-image, N times for binaryless) ---
+        for ocp_version in ${OCP_VERSIONS}; do
+          echo "==================== Processing OCP version ${ocp_version} ===================="
 
-        declare -i unreleased_pkg_count=0
-        for pkg in ${fragment_pkg_names}; do
-          if ! echo "${ti_pkg_names}" | grep -Fwq "${pkg}"; then
-            unreleased_pkg_count+=1
-            echo "${pkg} was not found in target index."
+          if [[ "${mode}" == "binaryless" ]]; then
+            cur_target_index_url="registry.redhat.io/redhat/redhat-operator-index:v${ocp_version}"
+          else
+            cur_target_index_url="${base_image_target_index_url}"
           fi
+          echo "Target index for OCP ${ocp_version}: ${cur_target_index_url}"
+          cur_target_index_repo_reg=$(get_image_registry_and_repository "${cur_target_index_url}")
+
+          echo "Rendering target index: ${cur_target_index_url}"
+          rendered_target_index_file=$(render_opm -t "${cur_target_index_url}" --file)
+          if [[ ! -f "${rendered_target_index_file}" ]]; then
+            fail ERROR "Task $(context.task.name) failed: Unable to render the fragment target index image: ${cur_target_index_url}"
+          fi
+
+          if ! ti_pkg_names=$(extract_unique_package_names_from_catalog "${rendered_target_index_file}" --file); then
+            fail FAILURE "Task $(context.task.name) failed: Could not get package names from the target index."
+          fi
+
+          declare -i unreleased_pkg_count=0
+          for pkg in ${fragment_pkg_names}; do
+            if ! echo "${ti_pkg_names}" | grep -Fwq "${pkg}"; then
+              unreleased_pkg_count+=1
+              echo "${pkg} was not found in target index ${cur_target_index_url}."
+            fi
+          done
+
+          if [[ "${unreleased_pkg_count}" -gt 0 ]]; then
+            echo "One or more packages in the FBC fragment were not found in the target index."
+            prev_ocp_version=$(get_prev_ocp_version "v${ocp_version}")
+            echo "Using the previous catalog OCP version to check for unreleased bundles: ${prev_ocp_version}"
+            cur_target_index_url="${cur_target_index_repo_reg}:${prev_ocp_version}"
+          fi
+
+          for arch_sha in "${arch_shas[@]}"; do
+            if ! unreleased_bundles=$(get_unreleased_bundle -i "$image_without_tag@$arch_sha" -b "$cur_target_index_url"); then
+              fail FAILURE "Task $(context.task.name) failed: Could not get unreleased bundle images from the fragment. Make sure you have ImagePullCredentials for registry.redhat.io"
+            fi
+
+            if [ -z "${unreleased_bundles}" ]; then
+              echo "No unreleased bundles found for OCP ${ocp_version} (arch ${arch_sha})."
+              continue
+            fi
+
+            for bundle in ${unreleased_bundles}; do
+              # Render and evaluate each bundle once; reuse the cached result for subsequent versions.
+              if [ -z "${bundle_scan_decision_map["$bundle"]:-}" ]; then
+                echo "Processing bundle image: ${bundle}"
+                render_ref="${bundle}"
+                image_accessible=0
+
+                if ! bundle_out=$(opm render "$render_ref"); then
+                  echo "Could not inspect original pullspec $render_ref. Checking if there's a mirror present"
+                  if [ -n "${image_mirror_map}" ]; then
+                    reg_and_repo=$(get_image_registry_and_repository "${render_ref}")
+                    mapfile -t mirrors < <(get_image_mirror_list "${reg_and_repo}" "${image_mirror_map}")
+                    if [[ -z "${mirrors[0]}" ]]; then
+                      echo "No mirrors found in image mirror map for ${reg_and_repo}"
+                    else
+                      echo "Mirrors for $reg_and_repo are:"
+                      printf "%s\n" "${mirrors[@]}"
+                      for mirror in "${mirrors[@]}"; do
+                        echo "Attempting to use mirror ${mirror}"
+                        replaced_image=$(replace_image_pullspec "$render_ref" "$mirror")
+                        if ! bundle_out=$(opm render "$replaced_image"); then
+                          echo "Mirror $mirror is inaccessible."
+                          continue
+                        fi
+                        image_accessible=1
+                        echo "Replacing $render_ref with $replaced_image"
+                        render_ref="$replaced_image"
+                        break
+                      done
+                    fi
+                  fi
+                else
+                  image_accessible=1
+                  echo "Successfully inspected $render_ref. Mirror not required."
+                fi
+
+                if [[ $image_accessible -eq 0 ]]; then
+                  fail FAILURE "Task $(context.task.name) failed: Could not render unreleased bundle image: ${bundle}. Make sure the image is accessible or a mirror is provided in images-mirror-set.yaml"
+                fi
+
+                subscription_label=$(echo "${bundle_out}" | jq -r '.properties[] | select((.value | type == "object") and (.value.annotations["operators.openshift.io/valid-subscription"] != null)) | (.value.annotations["operators.openshift.io/valid-subscription"] | fromjson)[]')
+                fips_annotation=$(echo "${bundle_out}" | jq -r '.properties[] | select((.value | type == "object") and (.value.annotations["features.operators.openshift.io/fips-compliant"]? == "true")) | .value.annotations["features.operators.openshift.io/fips-compliant"]')
+                created_at=$(echo "${bundle_out}" | jq -r '.properties[] | select((.value | type == "object") and (.value.annotations["createdAt"] != null)) | .value.annotations["createdAt"]' | head -1)
+
+                decision="SCAN"
+                if ! echo "${subscription_label}" | grep -e "OpenShift Kubernetes Engine" -e "OpenShift Container Platform" -e "OpenShift Platform Plus"; then
+                  echo "Subscription labels are: $subscription_label"
+                  if [ -z "${fips_annotation}" ] || [ "${fips_annotation}" != "true" ]; then
+                    echo "features.operators.openshift.io/fips-compliant not set to true. Skipping FIPS check for ${bundle}"
+                    decision="SKIP"
+                  else
+                    echo "features.operators.openshift.io/fips-compliant=true. Running FIPS check..."
+                  fi
+                else
+                  echo "Qualifying Red Hat subscription found."
+                  is_pre_fips_cutoff=false
+                  if [ -n "${created_at}" ]; then
+                    echo "Bundle createdAt: ${created_at}"
+                    created_at_ts=$(date -d "${created_at}" +%s 2>/dev/null || echo "")
+                    if [ -n "${created_at_ts}" ] && [ "${created_at_ts}" -lt "${FIPS_CUTOFF_EPOCH}" ]; then
+                      is_pre_fips_cutoff=true
+                      echo "Bundle was created before FIPS requirement date (2025-01-31)."
+                    fi
+                  fi
+                  if [ "${is_pre_fips_cutoff}" = true ]; then
+                    if [ -n "${fips_annotation}" ] && [ "${fips_annotation}" = "true" ]; then
+                      echo "Bundle claims fips-compliant=true. Running FIPS check..."
+                    else
+                      echo "Bundle created before FIPS requirement date and not claiming compliance. Skipping."
+                      decision="SKIP"
+                    fi
+                  else
+                    echo "Bundle created on or after FIPS requirement date. Running FIPS check..."
+                  fi
+                fi
+
+                if [ "${decision}" == "SKIP" ]; then
+                  bundle_scan_decision_map["$bundle"]="SKIP"
+                else
+                  bundle_scan_decision_map["$bundle"]="SCAN"
+                  bundle_related_images_map["$bundle"]=$(extract_related_images_from_bundle "$render_ref" | tr '\n' ' ' | tr -s ' ')
+                fi
+              fi
+
+              if [ "${bundle_scan_decision_map["$bundle"]}" == "SCAN" ] && [ -n "${bundle_related_images_map["$bundle"]:-}" ]; then
+                ocp_version_related_images_map["$ocp_version"]="${ocp_version_related_images_map["$ocp_version"]:-} ${bundle_related_images_map["$bundle"]}"
+              fi
+            done
+          done
+
+          echo "relatedImages for OCP ${ocp_version}: ${ocp_version_related_images_map["$ocp_version"]:-<none>}"
         done
 
-        # If package names not in the target index use the previous version
-        if [[ "${unreleased_pkg_count}" -gt 0 ]]; then
-          echo "One or more packages in the FBC fragment were not found in the target index."
-
-          prev_ocp_version=$(get_prev_ocp_version "${target_ocp_version}")
-          echo "Using the previous catalog OCP version to check for unreleased bundles: ${prev_ocp_version}"
-          target_index_url="${target_index_repo_reg}:${prev_ocp_version}"
-        fi
-
-        declare -A seen_related_images
-        while read -r _ arch_sha; do
-          digests_processed+=("\"$arch_sha\"")
-
-          if ! unreleased_bundles=$(get_unreleased_bundle -i "$image_without_tag@$arch_sha" -b "$target_index_url"); then
-            note="Task fbc-fips-check-oci-ta failed: Could not get unreleased bundle images from the fragment. Make sure you have ImagePullCredentials for registry.redhat.io"
-            echo "${note}"
-            TEST_OUTPUT=$(make_result_json -r FAILURE -f 1 -t "$note")
-            echo "${TEST_OUTPUT}" > /tekton/home/test_output.txt
-            exit 0
-          fi
-
-          if [ -z "${unreleased_bundles}" ]; then
-            echo "No unreleased bundles found. Skipping check."
-            exit 0
-          fi
-
-          for bundle in ${unreleased_bundles}; do
-            echo "Processing bundle image : ${bundle}"
-
-            image_accessible=0
-            if ! bundle_out=$(opm render "$bundle"); then
-              echo "Could not inspect original pullspec $bundle. Checking if there's a mirror present"
-              if [ -n "${image_mirror_map}" ]; then
-                reg_and_repo=$(get_image_registry_and_repository "${bundle}")
-                mapfile -t mirrors < <(get_image_mirror_list "${reg_and_repo}" "${image_mirror_map}")
-                if [[ -z "${mirrors[0]}" ]]; then
-                  echo "No mirrors found in image mirror map for ${reg_and_repo}"
-                else
-                  echo "Mirrors for $reg_and_repo are:"
-                  printf "%s\n" "${mirrors[@]}"
-
-                  for mirror in "${mirrors[@]}"; do
-                    echo "Attempting to use mirror ${mirror}"
-                    replaced_image=$(replace_image_pullspec "$bundle" "$mirror")
-                    if ! bundle_out=$(opm render "$replaced_image"); then
-                      echo "Mirror $mirror is inaccessible."
-                      continue
-                    fi
-                    image_accessible=1
-                    echo "Replacing $bundle with $replaced_image"
-                    bundle="$replaced_image"
-                    break
-                  done
-                fi
-              fi
-            else
-              image_accessible=1
-              echo "Successfully inspected $bundle. Mirror not required."
-            fi
-
-            # Run the FIPS check only if the bundle is part of the Openshift Subscription or has the fips label set
-            if [[ $image_accessible -eq 0 ]]; then
-              note="Task fbc-fips-check-oci-ta failed: Could not render unreleased bundle image: ${bundle}. Make sure the image is accessible or a mirror is provided for the same in images-mirror-set.yaml"
-              echo "${note}"
-              TEST_OUTPUT=$(make_result_json -r FAILURE -f 1 -t "$note")
-              echo "${TEST_OUTPUT}" > /tekton/home/test_output.txt
-              exit 0
-            fi
-            subscription_label=$(echo "${bundle_out}" | jq -r '.properties[] | select((.value | type == "object") and (.value.annotations["operators.openshift.io/valid-subscription"] != null)) | (.value.annotations["operators.openshift.io/valid-subscription"] | fromjson)[]')
-
-            fips_annotation=$(echo "${bundle_out}" | jq -r '.properties[] | select((.value | type == "object") and (.value.annotations["features.operators.openshift.io/fips-compliant"]? == "true")) | .value.annotations["features.operators.openshift.io/fips-compliant"]')
-
-            if ! echo "${subscription_label}" | grep -e "OpenShift Kubernetes Engine" -e "OpenShift Container Platform" -e "OpenShift Platform Plus"; then
-              echo "OpenShift Kubernetes Engine, OpenShift Platform Plus or OpenShift Container Platform are not present in operators.openshift.io/valid-subscription."
-              echo "Subscription labels are : $subscription_label"
-              if [ -z "${fips_annotation}" ] || [ "${fips_annotation}" != "true" ]; then
-                echo "The annotation features.operators.openshift.io/fips-compliant is also not set to true. Skipping the FIPS static check for ${bundle}"
-                continue
-              else
-                echo "The annotation features.operators.openshift.io/fips-compliant is set to true. Running the FIPS static check..."
-              fi
-            else
-              echo "OpenShift Kubernetes Engine, OpenShift Platform Plus or OpenShift Container Platform are present in operators.openshift.io/valid-subscription. Running the FIPS static check..."
-            fi
-
-            manifest_related_images=$(extract_related_images_from_bundle "$bundle")
-            if [ -n "$manifest_related_images" ]; then
-              for img in $manifest_related_images; do
-                if [ -z "${seen_related_images["$img"]:-}" ]; then
-                  unique_related_images+=("$img")
-                  seen_related_images["$img"]=1
-                fi
-              done
-            fi
-            echo "Current unique images list is ${unique_related_images[*]}"
-
+        # --- OUTPUT ---
+        if [[ "${mode}" == "binaryless" ]]; then
+          related_images_by_ocp_version_json="{}"
+          declare -i total_related_images=0
+          for ocp_version in ${OCP_VERSIONS}; do
+            related_images_by_ocp_version_json=$(echo "${related_images_by_ocp_version_json}" | jq \
+              --arg v "${ocp_version}" \
+              --arg imgs "${ocp_version_related_images_map["$ocp_version"]:-}" \
+              '.[$v] = ($imgs | split(" ") | map(select(length > 0)) | unique)')
+            count=$(echo "${related_images_by_ocp_version_json}" | jq --arg v "${ocp_version}" '.[$v] | length')
+            total_related_images=$((total_related_images + count))
           done
-        done < <(echo "$image_manifests" | jq -r 'to_entries[] | "\(.key) \(.value)"')
-
-        if [ ${#unique_related_images[@]} -gt 0 ]; then
-          echo "Unique related images: ${unique_related_images[*]}"
-          echo "${unique_related_images[*]}" >"/tekton/home/unique_related_images.txt"
+          echo "Related images per OCP version:"
+          echo "${related_images_by_ocp_version_json}" | jq '.' | tee "/tekton/home/related_images_by_version.json"
+          if [ "${total_related_images}" -eq 0 ]; then
+            echo "No related images found for any targeted OCP version. Nothing to scan."
+          fi
         else
-          echo "No related images found. Skipping check."
-          exit 0
+          # Flatten and deduplicate the single version's accumulated images.
+          mapfile -t unique_related_images < <(echo "${ocp_version_related_images_map["${OCP_VERSIONS}"]:-}" | tr ' ' '\n' | grep -v '^$' | sort -u)
+          if [ "${#unique_related_images[@]}" -gt 0 ]; then
+            echo "Unique related images: ${unique_related_images[*]}"
+            echo "${unique_related_images[*]}" > "/tekton/home/unique_related_images.txt"
+          else
+            echo "No related images found. Skipping check."
+            exit 0
+          fi
         fi
 
         # If the image is an Image Index, also add the Image Index digest to the list.
@@ -317,182 +391,314 @@ spec:
         set -euo pipefail
 
         echo "=========================================="
-        echo "Splitting images into buckets (max ${NUM_BUCKETS})"
+        echo "Splitting images into buckets (max ${NUM_BUCKETS} per version)"
         echo "=========================================="
 
         mkdir -p /var/workdir/buckets
 
-        # Helper function to finalize: copy metadata, create BUCKET_INDICES
-        # Uses global variable: actual_buckets
-        finalize() {
-          # Copy metadata files for check task (including test_output.txt for error propagation)
-          for file in target_ocp_version.txt related-images-map.txt images_processed.txt test_output.txt; do
-            if [ -f "/tekton/home/${file}" ]; then
-              cp "/tekton/home/${file}" /var/workdir/buckets/
-            fi
-          done
+        RELATED_IMAGES_JSON=/tekton/home/related_images_by_version.json
 
-          # Generate bucket indices JSON array for matrix expansion: ["0","1","2",...]
-          local indices_json="["
-          for ((i=0; i<actual_buckets; i++)); do
-            if [ $i -gt 0 ]; then
-              indices_json+=","
+        # Improved fetch_size: normalises non-numeric skopeo output to avoid arithmetic errors.
+        fetch_size() {
+          # shellcheck source=/dev/null
+          . /utils.sh
+          local img=$1 mirror_map=$2
+
+          inspect_size() {
+            local s
+            s=$(skopeo inspect "docker://${1}" 2>/dev/null | jq '[.LayersData[]?.Size // 0] | add // 0' 2>/dev/null) || s=0
+            [[ "${s}" =~ ^[0-9]+$ ]] || s=0
+            echo "${s}"
+          }
+
+          local size
+          size=$(inspect_size "${img}")
+          if [ "${size}" -gt 0 ]; then echo "${img}|${size}"; return 0; fi
+
+          if [ -n "$mirror_map" ]; then
+            reg_and_repo=$(get_image_registry_and_repository "${img}")
+            mapfile -t mirrors < <(get_image_mirror_list "${reg_and_repo}" "${mirror_map}")
+            if [[ -n "${mirrors[0]}" ]]; then
+              echo "Trying ${#mirrors[@]} mirror(s) for ${img}..." >&2
+              for mirror in "${mirrors[@]}"; do
+                replaced_image=$(replace_image_pullspec "$img" "$mirror")
+                echo "  Attempting mirror: ${replaced_image}" >&2
+                size=$(inspect_size "${replaced_image}")
+                if [ "${size}" -gt 0 ]; then
+                  echo "  Mirror succeeded, size: $((size / 1024 / 1024)) MB" >&2
+                  echo "${img}|${size}"
+                  return 0
+                fi
+                echo "  Mirror failed or returned size 0" >&2
+              done
             fi
-            indices_json+="\"${i}\""
-          done
-          indices_json+="]"
-          echo "Bucket indices: ${indices_json}"
-          echo -n "${indices_json}" > "$(results.BUCKET_INDICES.path)"
+          fi
+
+          echo "${img}|0"
         }
+        export -f fetch_size
 
-        # Read unique images (space-separated from 0.1 format)
-        if [ ! -f /tekton/home/unique_related_images.txt ]; then
-          echo "No images file found (previous step may have failed or no images to check)"
-          echo "0" > "$(results.TOTAL_IMAGES.path)"
-          # Always launch at least 1 worker to propagate any error from prepare step
-          actual_buckets=1
-          : > "/var/workdir/buckets/bucket-0.txt"
-          finalize
-          exit 0
-        fi
-
-        read -ra images < /tekton/home/unique_related_images.txt
-        num_images=${#images[@]}
-
-        # Write TOTAL_IMAGES result
-        echo "${num_images}" > "$(results.TOTAL_IMAGES.path)"
-
-        if [ "${num_images}" -eq 0 ]; then
-          echo "No images to split"
-          # Always launch at least 1 worker to propagate any error from prepare step
-          actual_buckets=1
-          : > "/var/workdir/buckets/bucket-0.txt"
-          finalize
-          exit 0
-        fi
-
-        # Calculate actual number of buckets: max(1, min(NUM_BUCKETS, num_images))
-        if [ "${num_images}" -lt "${NUM_BUCKETS}" ]; then
-          actual_buckets=${num_images}
-        else
-          actual_buckets=${NUM_BUCKETS}
-        fi
-        echo "Total images: ${num_images}, using ${actual_buckets} bucket(s)"
-
-        # Initialize empty buckets
-        for ((i=0; i<actual_buckets; i++)); do
-          : > "/var/workdir/buckets/bucket-${i}.txt"
-        done
-
-        echo "Load balancing: distributing images across ${actual_buckets} bucket(s)"
-
-        # Load image mirror map if available
         image_mirror_map=""
         if [ -f /tekton/home/related-images-map.txt ]; then
           image_mirror_map=$(cat /tekton/home/related-images-map.txt)
           echo "Loaded image mirror map for size fetching"
         fi
-
-        # Fetch image sizes in parallel
-        echo "Fetching image sizes (${SIZE_FETCH_PARALLEL} parallel)..."
-        fetch_size() {
-          # shellcheck source=/dev/null
-          . /utils.sh
-
-          local img=$1
-          local mirror_map=$2
-          local size=0
-
-          # Try original image first
-          if size=$(skopeo inspect "docker://${img}" 2>/dev/null | jq '[.LayersData[]?.Size // 0] | add // 0' 2>/dev/null); then
-            if [ "$size" -gt 0 ]; then
-              echo "${img}|${size}"
-              return 0
-            fi
-          fi
-
-          # Original failed or returned 0, try mirrors if available
-          if [ -n "$mirror_map" ]; then
-            reg_and_repo=$(get_image_registry_and_repository "${img}")
-            mapfile -t mirrors < <(get_image_mirror_list "${reg_and_repo}" "${mirror_map}")
-
-            if [[ -n "${mirrors[0]}" ]]; then
-              echo "Trying ${#mirrors[@]} mirror(s) for ${img}..." >&2
-
-              for mirror in "${mirrors[@]}"; do
-                replaced_image=$(replace_image_pullspec "$img" "$mirror")
-                echo "  Attempting mirror: ${replaced_image}" >&2
-
-                if size=$(skopeo inspect "docker://${replaced_image}" 2>/dev/null | jq '[.LayersData[]?.Size // 0] | add // 0' 2>/dev/null); then
-                  if [ "$size" -gt 0 ]; then
-                    echo "  ✓ Mirror succeeded, size: $((size / 1024 / 1024)) MB" >&2
-                    # Return original image reference with mirror's size
-                    echo "${img}|${size}"
-                    return 0
-                  fi
-                fi
-                echo "  ✗ Mirror failed or returned size 0" >&2
-              done
-            fi
-          fi
-
-          # All attempts failed, return size 0
-          echo "${img}|0"
-        }
-        export -f fetch_size
         export image_mirror_map
 
-        # shellcheck disable=SC2016
-        readarray -t sized_images < <(printf '%s\n' "${images[@]}" | xargs -P "${SIZE_FETCH_PARALLEL}" -I {} bash -c 'fetch_size "$@" "$1"' _ {} "$image_mirror_map")
+        if [ -f "${RELATED_IMAGES_JSON}" ]; then
+          # ==============================================================
+          # BINARYLESS MODE: multi-version buckets
+          # ==============================================================
+          echo "Binaryless mode: splitting into per-version buckets"
 
-        # Report size fetching results
-        non_zero_count=0
-        for item in "${sized_images[@]}"; do
-          size=$(echo "${item}" | cut -d'|' -f2)
-          if [ "$size" -gt 0 ]; then
-            non_zero_count=$((non_zero_count + 1))
+          copy_metadata() {
+            # target_ocp_version.txt intentionally excluded: each check branch derives its
+            # own OCP version from BUCKET_INDEX.
+            for file in related-images-map.txt images_processed.txt test_output.txt; do
+              if [ -f "/tekton/home/${file}" ]; then
+                cp "/tekton/home/${file}" /var/workdir/buckets/
+              fi
+            done
+          }
+
+          emit_bucket_indices() {
+            local indices_json
+            indices_json=$(printf '%s\n' "$@" | jq -R . | jq -cs .)
+            echo -n "${indices_json}" > "$(results.BUCKET_INDICES.path)"
+            echo "BUCKET_INDICES (${#} bucket(s)): ${indices_json}"
+          }
+
+          emit_sentinel_bucket() {
+            copy_metadata
+            : > "/var/workdir/buckets/bucket-none-0.txt"
+            echo "0" > "$(results.TOTAL_IMAGES.path)"
+            emit_bucket_indices "none-0"
+          }
+
+          mapfile -t versions < <(jq -r 'to_entries[] | select(.value | length > 0) | .key' "${RELATED_IMAGES_JSON}")
+
+          if [ "${#versions[@]}" -eq 0 ]; then
+            echo "No related images for any version. Nothing to scan."
+            emit_sentinel_bucket
+            exit 0
           fi
-        done
-        echo "Successfully fetched sizes for ${non_zero_count}/${#sized_images[@]} images"
 
-        # Sort by size (largest first)
-        readarray -t sorted < <(printf '%s\n' "${sized_images[@]}" | sort -t'|' -k2 -rn)
+          total_images=$(jq '[to_entries[] | .value | length] | add // 0' "${RELATED_IMAGES_JSON}")
+          echo "${total_images}" > "$(results.TOTAL_IMAGES.path)"
+          echo "Total (image, version) pairs: ${total_images}"
 
-        # Greedy algorithm: assign each image to lightest bucket
-        declare -a weights
-        for ((i=0; i<actual_buckets; i++)); do
-          weights[i]=0
-        done
+          # Fetch sizes once for the union of all versions' images.
+          mapfile -t all_images < <(jq -r '[.[][]] | unique | .[]' "${RELATED_IMAGES_JSON}")
+          echo "Fetching sizes for ${#all_images[@]} distinct image(s) (${SIZE_FETCH_PARALLEL} parallel)..."
 
-        for item in "${sorted[@]}"; do
-          img="${item%%|*}"
-          size="${item##*|}"
+          declare -A image_size
+          # shellcheck disable=SC2016
+          while IFS='|' read -r img size; do
+            [ -n "${img}" ] || continue
+            image_size["${img}"]="${size}"
+          done < <(printf '%s\n' "${all_images[@]}" | xargs -P "${SIZE_FETCH_PARALLEL}" -I {} bash -c 'fetch_size "$1" "$2"' _ {} "$image_mirror_map")
 
-          # Find lightest bucket
-          min_bucket=0
-          min_weight=${weights[0]}
-          for ((i=1; i<actual_buckets; i++)); do
-            if [ "${weights[$i]}" -lt "${min_weight}" ]; then
-              min_weight=${weights[$i]}
-              min_bucket=$i
+          # Estimate unknown sizes at the median to avoid piling them all into one bucket.
+          mapfile -t known_sizes < <(
+            for img in "${all_images[@]}"; do
+              if [ "${image_size["${img}"]:-0}" -gt 0 ]; then
+                echo "${image_size["${img}"]}"
+              fi
+            done | sort -n
+          )
+          median_size=0
+          if [ "${#known_sizes[@]}" -gt 0 ]; then
+            median_size=${known_sizes[$(( ${#known_sizes[@]} / 2 ))]}
+          fi
+          echo "Resolved sizes for ${#known_sizes[@]}/${#all_images[@]} image(s), median $((median_size / 1024 / 1024)) MB"
+
+          unknown_count=0
+          for img in "${all_images[@]}"; do
+            if [ "${image_size["${img}"]:-0}" -eq 0 ]; then
+              image_size["${img}"]=${median_size}
+              unknown_count=$((unknown_count + 1))
             fi
           done
+          if [ "${unknown_count}" -gt 0 ]; then
+            echo "Estimated ${unknown_count} unknown size(s) at the median"
+          fi
 
-          # Assign to lightest bucket
-          echo "${img}" >> "/var/workdir/buckets/bucket-${min_bucket}.txt"
-          weights[min_bucket]=$((weights[min_bucket] + size))
-        done
+          for version in "${versions[@]}"; do
+            mapfile -t images < <(jq -r --arg v "$version" '.[$v][]' "${RELATED_IMAGES_JSON}")
+            num_images=${#images[@]}
 
-        # Report
-        echo ""
-        echo "Bucket distribution:"
-        for ((i=0; i<actual_buckets; i++)); do
-          count=$(wc -l < "/var/workdir/buckets/bucket-${i}.txt")
-          weight_mb=$((weights[i] / 1024 / 1024))
-          echo "  Bucket ${i}: ${count} images, ${weight_mb} MB"
-        done
+            actual_buckets=${NUM_BUCKETS}
+            if [ "${num_images}" -lt "${actual_buckets}" ]; then
+              actual_buckets=${num_images}
+            fi
+            if [ "${actual_buckets}" -lt 1 ]; then
+              actual_buckets=1
+            fi
+            echo "OCP ${version}: ${num_images} image(s) across ${actual_buckets} bucket(s)"
 
-        finalize
+            declare -a weights counts
+            for ((i=0; i<actual_buckets; i++)); do
+              : > "/var/workdir/buckets/bucket-${version}-${i}.txt"
+              weights[i]=0
+              counts[i]=0
+            done
+
+            mapfile -t sorted < <(
+              for img in "${images[@]}"; do
+                printf '%s|%s\n' "${image_size["${img}"]:-0}" "${img}"
+              done | sort -t'|' -k1 -rn
+            )
+
+            # Greedy: assign each image to the lightest bucket; break ties on count.
+            for item in "${sorted[@]}"; do
+              size="${item%%|*}"
+              img="${item#*|}"
+
+              min_bucket=0
+              for ((i=1; i<actual_buckets; i++)); do
+                if [ "${weights[i]}" -lt "${weights[min_bucket]}" ] ||
+                   { [ "${weights[i]}" -eq "${weights[min_bucket]}" ] && [ "${counts[i]}" -lt "${counts[min_bucket]}" ]; }; then
+                  min_bucket=$i
+                fi
+              done
+
+              echo "${img}" >> "/var/workdir/buckets/bucket-${version}-${min_bucket}.txt"
+              weights[min_bucket]=$((weights[min_bucket] + size))
+              counts[min_bucket]=$((counts[min_bucket] + 1))
+            done
+            unset weights counts
+          done
+
+          # Collect non-empty bucket IDs from files that actually received images.
+          bucket_ids=()
+          for bucket_file in /var/workdir/buckets/bucket-*.txt; do
+            [ -s "${bucket_file}" ] || continue
+            stem=$(basename "${bucket_file}" .txt)
+            bucket_ids+=("${stem#bucket-}")
+          done
+
+          if [ "${#bucket_ids[@]}" -eq 0 ]; then
+            echo "No bucket received any image."
+            emit_sentinel_bucket
+            exit 0
+          fi
+
+          echo "Bucket distribution:"
+          for bucket_id in "${bucket_ids[@]}"; do
+            count=$(wc -l < "/var/workdir/buckets/bucket-${bucket_id}.txt")
+            echo "  bucket-${bucket_id}: ${count} image(s)"
+          done
+
+          copy_metadata
+          emit_bucket_indices "${bucket_ids[@]}"
+
+        else
+          # ==============================================================
+          # BASE-IMAGE MODE: single-version buckets with plain integer indices
+          # ==============================================================
+          echo "Base-image mode: single-version bucketing"
+
+          finalize() {
+            for file in target_ocp_version.txt related-images-map.txt images_processed.txt test_output.txt; do
+              if [ -f "/tekton/home/${file}" ]; then
+                cp "/tekton/home/${file}" /var/workdir/buckets/
+              fi
+            done
+
+            local indices_json="["
+            for ((i=0; i<actual_buckets; i++)); do
+              if [ $i -gt 0 ]; then
+                indices_json+=","
+              fi
+              indices_json+="\"${i}\""
+            done
+            indices_json+="]"
+            echo "Bucket indices: ${indices_json}"
+            echo -n "${indices_json}" > "$(results.BUCKET_INDICES.path)"
+          }
+
+          if [ ! -f /tekton/home/unique_related_images.txt ]; then
+            echo "No images file found (previous step may have failed or no images to check)"
+            echo "0" > "$(results.TOTAL_IMAGES.path)"
+            # Always launch at least 1 worker to propagate any error from prepare step
+            actual_buckets=1
+            : > "/var/workdir/buckets/bucket-0.txt"
+            finalize
+            exit 0
+          fi
+
+          read -ra images < /tekton/home/unique_related_images.txt
+          num_images=${#images[@]}
+
+          echo "${num_images}" > "$(results.TOTAL_IMAGES.path)"
+
+          if [ "${num_images}" -eq 0 ]; then
+            echo "No images to split"
+            actual_buckets=1
+            : > "/var/workdir/buckets/bucket-0.txt"
+            finalize
+            exit 0
+          fi
+
+          if [ "${num_images}" -lt "${NUM_BUCKETS}" ]; then
+            actual_buckets=${num_images}
+          else
+            actual_buckets=${NUM_BUCKETS}
+          fi
+          echo "Total images: ${num_images}, using ${actual_buckets} bucket(s)"
+
+          for ((i=0; i<actual_buckets; i++)); do
+            : > "/var/workdir/buckets/bucket-${i}.txt"
+          done
+
+          echo "Fetching image sizes (${SIZE_FETCH_PARALLEL} parallel)..."
+          # shellcheck disable=SC2016
+          readarray -t sized_images < <(printf '%s\n' "${images[@]}" | xargs -P "${SIZE_FETCH_PARALLEL}" -I {} bash -c 'fetch_size "$1" "$2"' _ {} "$image_mirror_map")
+
+          non_zero_count=0
+          for item in "${sized_images[@]}"; do
+            size=$(echo "${item}" | cut -d'|' -f2)
+            if [ "$size" -gt 0 ]; then
+              non_zero_count=$((non_zero_count + 1))
+            fi
+          done
+          echo "Successfully fetched sizes for ${non_zero_count}/${#sized_images[@]} images"
+
+          readarray -t sorted < <(printf '%s\n' "${sized_images[@]}" | sort -t'|' -k2 -rn)
+
+          declare -a weights
+          for ((i=0; i<actual_buckets; i++)); do
+            weights[i]=0
+          done
+
+          for item in "${sorted[@]}"; do
+            img="${item%%|*}"
+            size="${item##*|}"
+
+            min_bucket=0
+            min_weight=${weights[0]}
+            for ((i=1; i<actual_buckets; i++)); do
+              if [ "${weights[$i]}" -lt "${min_weight}" ]; then
+                min_weight=${weights[$i]}
+                min_bucket=$i
+              fi
+            done
+
+            echo "${img}" >> "/var/workdir/buckets/bucket-${min_bucket}.txt"
+            weights[min_bucket]=$((weights[min_bucket] + size))
+          done
+
+          echo ""
+          echo "Bucket distribution:"
+          for ((i=0; i<actual_buckets; i++)); do
+            count=$(wc -l < "/var/workdir/buckets/bucket-${i}.txt")
+            weight_mb=$((weights[i] / 1024 / 1024))
+            echo "  Bucket ${i}: ${count} images, ${weight_mb} MB"
+          done
+
+          finalize
+        fi
+
         echo "Done!"
       computeResources:
         requests:

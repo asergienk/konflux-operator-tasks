@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Binaryless FBC support: when `BUCKET_INDEX` is in version-prefixed format (e.g. `4.15-0`), the task derives `target_ocp_version.txt` from it automatically, enabling use with binaryless FBC fragments.
+
 ### Fixed
 
 - Bumped the `konflux-test` image to `v1.5.13` using the `latest` digest.

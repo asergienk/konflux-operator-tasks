@@ -89,6 +89,12 @@ spec:
           fi
         done
 
+        # Binaryless mode: BUCKET_INDEX is "4.15-0" style; derive target_ocp_version from it.
+        # Base-image mode already has target_ocp_version.txt from the buckets artifact above.
+        if [[ "${BUCKET_INDEX}" =~ ^[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+          echo "${BUCKET_INDEX%-*}" > /tekton/home/target_ocp_version.txt
+        fi
+
         if [ -f /tekton/home/target_ocp_version.txt ]; then
           echo "Target OCP version: $(cat /tekton/home/target_ocp_version.txt)"
         fi
