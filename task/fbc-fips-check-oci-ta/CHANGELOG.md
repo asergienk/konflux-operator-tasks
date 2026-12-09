@@ -5,6 +5,7 @@
 ### Added
 
 - Added `push-fips-report` step to attach `fips-report.json` as an OCI referrer to the FBC fragment image after the FIPS scan completes (CLOUDDST-33284).
+- Writes `bundle_image_map.json` mapping each unreleased bundle name to its related image pullspecs, enabling bundle-scoped FIPS report output (CLOUDDST-33370).
 
 ### Changed
 
