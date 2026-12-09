@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Binaryless FBC support: when the `dev.konflux-ci.fbc.openshift.versions` label is present on the FBC fragment, the task processes multiple OCP versions and emits version-prefixed bucket indices (e.g. `["4.15-0","4.16-0"]`). Base-image FBC (no label) continues to work unchanged with plain integer indices.
+- `createdAt`-based FIPS exemption: bundles created before 2025-01-31 with qualifying subscriptions but without `fips-compliant=true` are skipped.
+- Improved `fetch_size` reliability: non-numeric skopeo output is normalised to 0 instead of causing an arithmetic error.
+- Sentinel bucket (`none-0`) is emitted in binaryless mode when there are no images to scan, ensuring the check task always runs and can propagate any prepare-step error.
+
 ### Changed
 
 - Set step `computeResources` from analyzer MAX+5% (2026-11-05; short retention): `use-trusted-artifact` 3Gi/50m (no observability → match TA default); `get-unique-related-images` 12Gi+`limits.cpu` → 6Gi/1000m (no `limits.cpu`); `split-into-buckets` 192Mi/350m; `create-buckets-artifact` 64Mi/50m (KONFLUX-14672).
