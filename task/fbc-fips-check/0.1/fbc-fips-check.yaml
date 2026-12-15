@@ -166,6 +166,7 @@ spec:
         declare -A seen_related_images
         declare -A seen_bundle_images
         declare -A bundle_image_map
+
         while read -r _ arch_sha; do
           digests_processed+=("\"$arch_sha\"")
 
@@ -177,9 +178,14 @@ spec:
             exit 0
           fi
 
+          # HARDCODED FOR TESTING - REMOVE BEFORE MERGING
+          unreleased_bundles="registry.redhat.io/migration-toolkit-virtualization/mtv-operator-bundle@sha256:3d0409c1a0b17c51d3dbd5aa0371edd597e3c5ba194aad987fe867dd804d1923
+registry.redhat.io/migration-toolkit-virtualization/mtv-operator-bundle@sha256:cd9f6036a7a434eec5fa31ce4761e1d3dd728ddacdeb09bc54130dbaca5386c1"
+          # END HARDCODED
+
           if [ -z "${unreleased_bundles}" ]; then
             echo "No unreleased bundles found. Skipping check."
-            exit 0
+            continue
           fi
 
           for bundle in ${unreleased_bundles}; do
@@ -369,6 +375,11 @@ spec:
         else
           echo "Task was skipped. Exiting"
           exit 0
+        fi
+
+        if [ -e "/tekton/home/fips-report.json" ]; then
+          echo "=== FIPS report ==="
+          cat /tekton/home/fips-report.json
         fi
     - name: push-fips-report
       image: quay.io/konflux-ci/oras:latest@sha256:1cc659b4d30536ec98300ac551739ef36dee345a7dcfe06129fd78abdc3688ac
